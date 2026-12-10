@@ -6,12 +6,17 @@ import (
 	"github.com/bytedance/sonic"
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/patcher"
+	"github.com/expr-lang/expr/types"
+	"github.com/expr-lang/expr/vm"
 	"github.com/go-playground/validator/v10"
 	"github.com/jinzhu/copier"
 	"github.com/mitchellh/mapstructure"
 	"github.com/samber/lo"
 	"github.com/tidwall/sjson"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 )
 
 var (
@@ -30,6 +35,34 @@ type SankeyTransformer struct {
 	expressions []string
 	envs        map[string]any
 	exprOptions []expr.Option
+	programs    *programCache
+}
+
+// Keep only the latest input type. Programs never retain the previous row's output.
+type programCache struct {
+	mu           sync.Mutex
+	srcType      reflect.Type
+	byExpression map[string]*vm.Program
+}
+
+func (c *programCache) compile(srcType reflect.Type, expression string, options []expr.Option) (*vm.Program, error) {
+	if c == nil {
+		return expr.Compile(expression, options...)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.srcType != srcType || c.byExpression == nil {
+		c.srcType = srcType
+		c.byExpression = make(map[string]*vm.Program)
+	}
+	if program := c.byExpression[expression]; program != nil {
+		return program, nil
+	}
+	program, err := expr.Compile(expression, options...)
+	if err == nil {
+		c.byExpression[expression] = program
+	}
+	return program, err
 }
 
 // NewSankeyTransformer
@@ -46,6 +79,10 @@ func NewSankeyTransformer(opts ...SankeyOption) *SankeyTransformer {
 	for _, opt := range opts {
 		opt(transformer)
 	}
+	// Environment schemas and custom compiler options can depend on mutable values.
+	if len(transformer.exprOptions) == 0 && len(transformer.envs) == 0 {
+		transformer.programs = new(programCache)
+	}
 	return transformer
 }
 
@@ -59,6 +96,7 @@ type SankeyOption func(*SankeyTransformer)
 func WithExprOptions(exprOptions ...expr.Option) SankeyOption {
 	return func(st *SankeyTransformer) {
 		st.exprOptions = append(st.exprOptions, exprOptions...)
+		st.programs = nil
 	}
 }
 
@@ -80,6 +118,7 @@ func WithExpressions(expressions ...string) SankeyOption {
 //	@return SankeyOption
 func WithEnvs(envs map[string]interface{}) SankeyOption {
 	return func(st *SankeyTransformer) {
+		st.programs = nil
 		for k, v := range envs {
 			st.envs[k] = v
 		}
@@ -109,7 +148,7 @@ func (s *SankeyTransformer) Map(src any) (map[string]any, error) {
 		return nil, fmt.Errorf("failed to marshal dst string: %w", err)
 	}
 
-	mergedOptions := append(builtinOptions, s.exprOptions...)
+	mergedOptions := append(slices.Clone(builtinOptions), s.exprOptions...)
 	// nolint
 	ctx := context.WithValue(context.TODO(), "dstCtxKey", atDstStr)
 
@@ -137,35 +176,28 @@ func (s *SankeyTransformer) Map(src any) (map[string]any, error) {
 	origEvalOptions := append(mergedOptions, expr.Env(mergedEnvs))
 	shelfEvalOptions := append(origEvalOptions, expr.Patch(patcher.WithContext{Name: "$dst"}))
 
+	cache := s.programs
+	if _, schema := src.(types.Map); schema {
+		cache = nil
+	}
 	for _, expression := range s.expressions {
-
-		if strings.HasPrefix(expression, "reset(") ||
-			strings.HasPrefix(expression, "set(") ||
-			strings.HasPrefix(expression, "drop(") {
-
-			program, compileErr := expr.Compile(expression, shelfEvalOptions...)
-			if compileErr != nil {
-				return nil, fmt.Errorf("failed to compile expression '%s': %w", expression, compileErr)
-			}
-
-			output, runErr := expr.Run(program, mergedEnvs)
-			if runErr != nil {
-				return nil, fmt.Errorf("failed to run program with expression '%s': %w", expression, runErr)
-			}
-			// nolint
+		writes := strings.HasPrefix(expression, "reset(") ||
+			strings.HasPrefix(expression, "set(") || strings.HasPrefix(expression, "drop(")
+		options := origEvalOptions
+		if writes {
+			options = shelfEvalOptions
+		}
+		program, err := cache.compile(reflect.TypeOf(src), expression, options)
+		if err != nil {
+			return nil, fmt.Errorf("failed to compile expression '%s': %w", expression, err)
+		}
+		output, err := expr.Run(program, mergedEnvs)
+		if err != nil {
+			return nil, fmt.Errorf("failed to run program with expression '%s': %w", expression, err)
+		}
+		if writes {
 			ctx = context.WithValue(ctx, "dstCtxKey", output)
 			mergedEnvs["$dst"] = ctx
-		} else {
-
-			program, compileErr := expr.Compile(expression, origEvalOptions...)
-			if compileErr != nil {
-				return nil, fmt.Errorf("failed to compile expression '%s': %w", expression, compileErr)
-			}
-
-			_, runErr := expr.Run(program, mergedEnvs)
-			if runErr != nil {
-				return nil, fmt.Errorf("failed to run program with expression '%s': %w", expression, runErr)
-			}
 		}
 	}
 

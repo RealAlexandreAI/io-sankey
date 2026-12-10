@@ -2,7 +2,9 @@ package iosankey
 
 import (
 	"fmt"
+	"github.com/expr-lang/expr/conf"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,4 +158,57 @@ func Test_Readme(t *testing.T) {
 		t.Errorf("error occur. %v", err)
 	}
 
+}
+
+func BenchmarkMapRepeatedStruct(b *testing.B) {
+	transformer := NewSankeyTransformer(WithExpressions("reset()", `set("value", $src.IntValue)`, `set("name", $src.StringValue)`))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := transformer.Map(mixedData); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestCompiledProgramsReadEachRowAndRespectInputTypes(t *testing.T) {
+	type first struct{ Value string }
+	type second struct {
+		Ignored string
+		Value   string
+	}
+	transformer := NewSankeyTransformer(WithExpressions("reset()", `set("result", $src.Value)`))
+	var workers sync.WaitGroup
+	for i := 0; i < 48; i++ {
+		workers.Add(1)
+		go func(i int) {
+			defer workers.Done()
+			want := strconv.Itoa(i)
+			var src any = first{Value: want}
+			if i%2 == 0 {
+				src = second{Value: want}
+			}
+			result, err := transformer.Map(src)
+			if err != nil || result["result"] != want {
+				t.Errorf("row %d: got %v, err %v", i, result, err)
+			}
+		}(i)
+	}
+	workers.Wait()
+}
+
+func TestCustomCompilerOptionsStillRunForEveryRow(t *testing.T) {
+	calls := 0
+	transformer := NewSankeyTransformer(WithExpressions("reset()"))
+	if _, err := transformer.Map(mixedData); err != nil {
+		t.Fatal(err)
+	}
+	WithExprOptions(func(*conf.Config) { calls++ })(transformer)
+	for range 2 {
+		if _, err := transformer.Map(mixedData); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("compiler option called %d times, want 2", calls)
+	}
 }
