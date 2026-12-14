@@ -196,6 +196,7 @@ func (s *SankeyTransformer) Map(src any) (map[string]any, error) {
 			return nil, fmt.Errorf("failed to run program with expression '%s': %w", expression, err)
 		}
 		if writes {
+			// nolint
 			ctx = context.WithValue(ctx, "dstCtxKey", output)
 			mergedEnvs["$dst"] = ctx
 		}
