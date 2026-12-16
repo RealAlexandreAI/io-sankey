@@ -15,7 +15,6 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  checks: write
 
 concurrency:
   group: lint-${{ github.workflow }}-${{ github.ref }}
@@ -39,6 +38,10 @@ jobs:
     needs: wake
     runs-on: [self-hosted, instabox, instabox-usa]
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
     steps:
       - name: Reclaim obsolete Instabox runner caches
         shell: bash
